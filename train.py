@@ -302,6 +302,8 @@ while True:
         # immediately async prefetch next batch while model is doing the forward pass on the GPU
         X, Y = get_batch('train')
         # backward pass, with gradient scaling if training in fp16
+        #在DDP中loss.backward()被调用时，如果model.require_backward_grad_sync参数为True会强制触发all_reduceed，让各节点上的参数强制同步，如果有节点速度比较慢，则速度快的节点会被堵塞，直到所有节点都算完了，然后进行同步
+        #需要注意的是，现在本地累积，然后再在节点之间同步，比每次都同步，等几次之后再更新参数，要更高效，主要是减少了节点间同步通信的成本
         scaler.scale(loss).backward()
     # clip the gradient
     if grad_clip != 0.0:

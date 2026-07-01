@@ -235,7 +235,8 @@ class GPT(nn.Module):
         sd_keys = [k for k in sd_keys if not k.endswith('.attn.bias')] # discard this mask / buffer, not a param
 
         # init a huggingface/transformers model
-        model_hf = GPT2LMHeadModel.from_pretrained(model_type)
+        model_path = f'./models/{model_type}'
+        model_hf = GPT2LMHeadModel.from_pretrained(model_path)
         sd_hf = model_hf.state_dict()
 
         # copy while ensuring all of the parameters are aligned and match in names and shapes
@@ -293,12 +294,23 @@ class GPT(nn.Module):
         N = self.get_num_params()
         cfg = self.config
         L, H, Q, T = cfg.n_layer, cfg.n_head, cfg.n_embd//cfg.n_head, cfg.block_size
-        flops_per_token = 6*N + 12*L*H*Q*T
+        # 分为线性层和注意力层的计算
+        #线性层 ：6N = 2N（正向传播） + 4N（反向传播）。
+        #1个参数，在一次前向中，进行一次矩阵计算，进行一次乘法和一次加法，算2次，即2N。
+        #在一次反向中，进行两次矩阵计算，同样是一个参数，一次是中间变量x的梯度：输入梯度*W，另外一次是计算参数w的梯度：输入梯度*x，按照前向的逻辑，总共是4N。
+        #注意力层：12 LHQT = 4LHQT（正向传播） + 8LHQT（反向传播）
+        #注意力层的计算没有单独的可更新参数，都是通过线性层的中间结果进行计算，所以要额外算一下开销
+        #计算开销主要在于两次矩阵的计算，先计算1个单头的token的注意力，即 att = Q(1, Q) * K.trans(Q, T) = 2 *Q * T，以及  att(1,T) * V(T,Q) = 2 * T * Q，加起来是 4TQ，且这是没有考虑多个layer的情况，并且每个块里还有多个头，都算上之后就是 4LHQT
+        #反向传播时，按照前向的思路，要进行四次矩阵运算，分两次进行，每次但头单token的运算量是 2QT ，加起来就是8QT，考虑layer和head，总共就是8LHQT
+        #所以注意力计算部分加起来总共是12LHQT  
+        #在计算时不考虑softmax、layernorm、以及embedding主要是这些部分计算出来的需要浮点数运算次数占整个的比例很低，小于1%，所以直接去掉。
+        #正是因为把一些运算去掉了，所以这个估算出来的mfu是一个保守的mfu
+        flops_per_token = 6*N + 12*L*H*Q*T  
         flops_per_fwdbwd = flops_per_token * T
         flops_per_iter = flops_per_fwdbwd * fwdbwd_per_iter
         # express our flops throughput as ratio of A100 bfloat16 peak flops
         flops_achieved = flops_per_iter * (1.0/dt) # per second
-        flops_promised = 312e12 # A100 GPU bfloat16 peak flops is 312 TFLOPS
+        flops_promised = 1e12 # A100 GPU bfloat16 peak flops is 312 TFLOPS
         mfu = flops_achieved / flops_promised
         return mfu
 
